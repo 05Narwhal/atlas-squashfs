@@ -1,0 +1,43 @@
+[package]
+name = "atlas-squashfs"
+version = "26.1.0-a"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "Read SquashFS 4 images (gzip, lzma, lzo, xz, lz4, zstd; fragments, xattrs, export table) and rebuild one with changes."
+repository = "https://github.com/05Narwhal/atlas-squashfs"
+documentation = "https://disk-atlas.julianloy.com/docs"
+readme = "README.md"
+keywords = ["squashfs", "filesystem", "compression", "parser"]
+categories = ["filesystem", "parser-implementations"]
+authors = ["Julian A. Loy"]
+
+[features]
+# The synthetic image builder and seed inputs, for crates that test against this one.
+test-util = []
+
+[dependencies]
+atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+# gzip blocks (zlib streams); the same crate atlas-btrfs and atlas-cramfs read zlib with. MIT/Zlib/Apache-2.0.
+miniz_oxide = "0.8"
+# zstd blocks; the crate atlas-btrfs reads zstd with. MIT.
+zstd = { version = "0.14", default-features = false }
+# lz4 blocks (raw LZ4 blocks, no frame). MIT; release 2026-11.
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
+# lzo blocks (pure Rust, compress and decompress). MIT; release 2026-11. (lzo1x is GPL-2.0 only: not used.)
+lzokay-native = "0.2"
+# lzma (LZMA alone) and xz blocks, with the BCJ filters (pure Rust). Apache-2.0; release 2026-11.
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+undocumented_unsafe_blocks = "deny"
