@@ -835,6 +835,25 @@ impl BlockSource for RawFile {
 
 /// The most nodes [`Squashfs::tree`] walks.
 const MAX_TREE_NODES: u32 = 4 << 20;
+/// The most bytes of names, link targets and attributes [`Squashfs::tree`] holds.
+const MAX_TREE_BYTES: u64 = 64 << 20;
+
+/// What `tree` may still spend, and the folder listings it has walked.
+struct TreeBudget {
+    nodes: u32,
+    bytes: u64,
+    folders: std::collections::HashSet<(u64, u32)>,
+}
+
+impl TreeBudget {
+    fn spend(&mut self, at: u64, n: u64) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_sub(n)
+            .ok_or_else(|| invalid(at, "bytes of names and attributes", MAX_TREE_BYTES))?;
+        Ok(())
+    }
+}
 
 impl Squashfs {
     /// The whole tree, ready to encode again. File data stays in the image
@@ -842,7 +861,11 @@ impl Squashfs {
     /// block by block as stored. Names that are one inode (the same directory
     /// entry reference) stay one file.
     pub fn tree(&self) -> Result<crate::build::Node> {
-        let mut budget = MAX_TREE_NODES;
+        let mut budget = TreeBudget {
+            nodes: MAX_TREE_NODES,
+            bytes: MAX_TREE_BYTES,
+            folders: std::collections::HashSet::new(),
+        };
         self.node_tree(self.inner.sup.root, "", 0, &mut budget)
     }
 
@@ -851,21 +874,27 @@ impl Squashfs {
         at: u64,
         name: &str,
         depth: u32,
-        budget: &mut u32,
+        budget: &mut TreeBudget,
     ) -> Result<crate::build::Node> {
         use crate::build::{Content, Data, Node, Special};
         if depth > 256 {
             return Err(invalid(at, "folder depth", u64::from(depth)));
         }
         // A folder that lists itself would otherwise be walked without end.
-        *budget = budget
+        budget.nodes = budget
+            .nodes
             .checked_sub(1)
             .ok_or_else(|| invalid(at, "entries in the image", u64::from(MAX_TREE_NODES)))?;
+        budget.spend(at, name.len() as u64)?;
         let (i, m) = self.inner.inode_at(at)?;
         let mut id = Some(at);
         let content = match i.kind {
             Kind::Dir => {
                 id = None;
+                // A folder has one name: its listing reached twice is a cycle or a shared subtree.
+                if i.size > 3 && !budget.folders.insert((i.start, i.offset)) {
+                    return Err(invalid(at, "folder listed twice", i.start));
+                }
                 let mut kids = Vec::new();
                 let mut walk = self.inner.walk(&i)?;
                 while let Some(f) = self.inner.next(&mut walk)? {
@@ -876,14 +905,18 @@ impl Squashfs {
             Kind::File => Content::File(Data::Raw(Arc::new(RawFile {
                 file: self.file_of(at, &i, m)?,
             }))),
-            Kind::Link => Content::Link(String::from_utf8_lossy(&i.target).into_owned()),
+            Kind::Link => {
+                budget.spend(at, i.target.len() as u64)?;
+                Content::Link(String::from_utf8_lossy(&i.target).into_owned())
+            }
             Kind::Block => Content::Special(Special::Block(i.rdev)),
             Kind::Char => Content::Special(Special::Char(i.rdev)),
             Kind::Fifo => Content::Special(Special::Fifo),
             Kind::Socket => Content::Special(Special::Socket),
         };
         let mut xattrs = Vec::new();
-        for (attr, _, _) in self.inner.attributes(&i, None, 0)? {
+        for (attr, size, _) in self.inner.attributes(&i, None, 0)? {
+            budget.spend(at, size.saturating_add(attr.len() as u64))?;
             let value = self
                 .inner
                 .attributes(
