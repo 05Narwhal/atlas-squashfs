@@ -273,11 +273,13 @@ fn digest(fs: &crate::Squashfs) -> Option<Vec<String>> {
                 let path = format!("{rel}/{}", e.name);
                 let meta = fs.metadata(e.node).ok()?;
                 let owner = meta.owner?;
+                // The inode's kind: a directory entry may name another kind, and the rebuild writes the inode's.
+                let kind = meta.kind;
                 let mut line = format!(
                     "{:?} {path} {:o} {} {}",
-                    e.kind, owner.mode, owner.user, owner.group
+                    kind, owner.mode, owner.user, owner.group
                 );
-                match e.kind {
+                match kind {
                     NodeKind::Directory => stack.push((e.node, path.clone())),
                     NodeKind::Symlink => {
                         let _ = write!(line, " {}", meta.link_target.unwrap_or_default());
