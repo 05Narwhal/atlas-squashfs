@@ -24,3 +24,10 @@ path = "fuzz_targets/open.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rebuild"
+path = "fuzz_targets/rebuild.rs"
+test = false
+doc = false
+bench = false

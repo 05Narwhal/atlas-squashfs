@@ -40,6 +40,7 @@
     )
 )]
 
+pub mod build;
 mod comp;
 mod format;
 mod read;
@@ -49,4 +50,4 @@ pub mod testkit;
 mod tests;
 
 pub use format::{Compressor, Flags, MAX_BLOCK, MIN_BLOCK};
-pub use read::{Squashfs, mount};
+pub use read::{RawFile, Squashfs, mount};

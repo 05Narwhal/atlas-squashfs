@@ -160,7 +160,53 @@ pub fn tiny() -> Vec<u8> {
 
 /// The images used as fuzz seeds.
 pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
-    vec![("squashfs-tiny", tiny())]
+    let mut out = vec![("squashfs-tiny", tiny())];
+    for (name, comp) in [
+        ("squashfs-enc-gzip", crate::Compressor::Gzip),
+        ("squashfs-enc-zstd", crate::Compressor::Zstd),
+        ("squashfs-enc-lz4", crate::Compressor::Lz4),
+        ("squashfs-enc-xz", crate::Compressor::Xz),
+        ("squashfs-enc-lzo", crate::Compressor::Lzo),
+        ("squashfs-enc-lzma", crate::Compressor::Lzma),
+    ] {
+        out.push((name, encoded_small(comp)));
+    }
+    out
+}
+
+/// A small tree encoded with `comp`: a file of two blocks and a fragment tail,
+/// a block of zeros, attributes, a link, two names of one file and an empty folder.
+pub fn encoded_small(comp: crate::Compressor) -> Vec<u8> {
+    use crate::build::{Data, Node, Options, encode};
+    let mut a = Node::file("a", 0o644, Data::Bytes(pattern(9000).into()));
+    a.xattrs = vec![("user.k".into(), b"value".to_vec())];
+    let mut zeros = vec![0u8; 8192];
+    zeros.extend_from_slice(b"tail");
+    let mut h1 = Node::file("h1", 0o600, Data::Bytes(pattern(100).into()));
+    h1.id = Some(1);
+    let mut h2 = Node::file("h2", 0o600, Data::Bytes(pattern(100).into()));
+    h2.id = Some(1);
+    let root = Node::dir(
+        "",
+        0o755,
+        vec![
+            a,
+            Node::file("z", 0o644, Data::Bytes(zeros.into())),
+            Node::link("l", "a"),
+            h1,
+            h2,
+            Node::dir("d", 0o700, Vec::new()),
+        ],
+    );
+    let options = Options {
+        compressor: comp,
+        block_size: 4096,
+        exportable: true,
+        ..Options::default()
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    encode(&root, &options, &mut out).unwrap();
+    out.into_inner()
 }
 
 /// Mounts `data` and walks and reads everything reachable. Never panics.
@@ -203,5 +249,120 @@ pub fn fuzz_open(data: &[u8]) {
                 break;
             }
         }
+    }
+}
+
+/// One line per node of a mounted image: kind, path, permission bits, size,
+/// link target or CRC-32, and its attributes. `None` when the walk cannot
+/// finish (an error, or too much to read).
+fn digest(fs: &crate::Squashfs) -> Option<Vec<String>> {
+    use std::fmt::Write as _;
+    let mut out = Vec::new();
+    let mut total = 0u64;
+    let mut stack = vec![(fs.root(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let mut stream = fs.read_dir(dir).ok()?;
+        let mut batch = DirBatch::new();
+        loop {
+            batch.clear();
+            let progress = stream.next_batch(&mut batch, 64).ok()?;
+            for e in batch.iter() {
+                if out.len() > 20_000 {
+                    return None;
+                }
+                let path = format!("{rel}/{}", e.name);
+                let meta = fs.metadata(e.node).ok()?;
+                let owner = meta.owner?;
+                let mut line = format!(
+                    "{:?} {path} {:o} {} {}",
+                    e.kind, owner.mode, owner.user, owner.group
+                );
+                match e.kind {
+                    NodeKind::Directory => stack.push((e.node, path.clone())),
+                    NodeKind::Symlink => {
+                        let _ = write!(line, " {}", meta.link_target.unwrap_or_default());
+                    }
+                    NodeKind::File => {
+                        let src = fs.open(e.node, Stream::Data).ok()?;
+                        total = total.saturating_add(src.len());
+                        if src.len() > 1 << 20 || total > 4 << 20 {
+                            return None;
+                        }
+                        let mut buf = vec![0u8; usize::try_from(src.len()).ok()?];
+                        src.read_at(0, &mut buf).ok()?;
+                        let _ = write!(line, " {} {:08x}", buf.len(), crc(&buf));
+                    }
+                    NodeKind::Other => {}
+                }
+                let mut attrs = fs.xattrs(e.node).ok()?;
+                attrs.sort_by(|a, b| a.name.cmp(&b.name));
+                for a in attrs {
+                    let v = fs.read_xattr(e.node, &a.name, 1 << 16).ok()??;
+                    let _ = write!(line, " [{} {:08x}]", a.name, crc(&v));
+                }
+                out.push(line);
+            }
+            if !matches!(progress, DirProgress::More) {
+                break;
+            }
+        }
+    }
+    out.sort();
+    Some(out)
+}
+
+fn crc(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+/// Mounts `data`; if it mounts and its tree is small enough to read, encodes
+/// the tree again with the image's own settings (the stored blocks are
+/// copied) and with 4096-byte gzip blocks and the opposite fragment setting
+/// (everything is recompressed), and checks that each result reads exactly
+/// as the original. Never panics.
+pub fn fuzz_rebuild(data: &[u8]) {
+    use crate::build::{Options, encode};
+    let Ok(fs) = mount(Arc::new(MemSource::new(data.to_vec()))) else {
+        return;
+    };
+    let Ok(tree) = fs.tree() else { return };
+    let Some(before) = digest(&fs) else { return };
+    let own = Options {
+        compressor: fs.compressor(),
+        block_size: fs.block_size(),
+        compressor_options: fs.compressor_options().to_vec(),
+        mod_time: fs.mod_time(),
+        fragments: !fs.flags().has(crate::Flags::NO_FRAGMENTS),
+        exportable: fs.flags().has(crate::Flags::EXPORTABLE),
+    };
+    for options in [
+        own.clone(),
+        Options {
+            compressor: crate::Compressor::Gzip,
+            block_size: 4096,
+            compressor_options: Vec::new(),
+            fragments: !own.fragments,
+            ..own
+        },
+    ] {
+        let mut out = std::io::Cursor::new(Vec::new());
+        if encode(&tree, &options, &mut out).is_err() {
+            continue;
+        }
+        let again = mount(Arc::new(MemSource::new(out.into_inner())))
+            .expect("an image this crate wrote does not mount");
+        let after = digest(&again).expect("a rebuilt image does not read");
+        assert_eq!(before, after, "a rebuilt image reads differently");
     }
 }

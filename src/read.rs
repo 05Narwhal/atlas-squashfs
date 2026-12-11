@@ -764,6 +764,151 @@ impl BlockSource for SqFile {
     }
 }
 
+/// A file's data with access to its stored blocks, so [`crate::build`] can
+/// copy them into a new image without decompressing and compressing them
+/// again. Reading it as a [`BlockSource`] gives the decompressed bytes.
+pub struct RawFile {
+    file: SqFile,
+}
+
+impl RawFile {
+    /// The data block size of the image this file is in.
+    pub fn block_size(&self) -> u32 {
+        self.file.inner.sup.block_size
+    }
+
+    /// The compressor of the image this file is in.
+    pub fn compressor(&self) -> Compressor {
+        self.file.inner.sup.comp
+    }
+
+    /// The size word of each block (the length as stored, with bit 24 set when
+    /// the block is not compressed; 0 for a block of zeros left out).
+    pub fn words(&self) -> &[u32] {
+        &self.file.sizes
+    }
+
+    /// Where the first block starts in the image.
+    pub fn start(&self) -> u64 {
+        self.file.offs.first().copied().unwrap_or(0)
+    }
+
+    /// Block `index` as stored (empty for a block of zeros left out).
+    pub fn raw_block(&self, index: usize) -> Result<Vec<u8>> {
+        let word = self
+            .file
+            .sizes
+            .get(index)
+            .copied()
+            .ok_or(Error::OutOfBounds {
+                offset: index as u64,
+                len: 1,
+                size: self.file.sizes.len() as u64,
+            })?;
+        let clen = word & !UNCOMPRESSED_BLOCK;
+        let start = self.file.offs.get(index).copied().unwrap_or(0);
+        if clen == 0 {
+            return Ok(Vec::new());
+        }
+        if u64::from(clen) > u64::from(self.file.inner.sup.block_size) {
+            return Err(invalid(start, "block length", u64::from(clen)));
+        }
+        self.file
+            .inner
+            .read(start, usize::try_from(clen).unwrap_or(0))
+    }
+}
+
+impl BlockSource for RawFile {
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+
+    fn sector_size(&self) -> u32 {
+        512
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.file.read_at(offset, buf)
+    }
+}
+
+/// The most nodes [`Squashfs::tree`] walks.
+const MAX_TREE_NODES: u32 = 4 << 20;
+
+impl Squashfs {
+    /// The whole tree, ready to encode again. File data stays in the image
+    /// (nothing is read until [`crate::build::encode`] runs) and is copied
+    /// block by block as stored. Names that are one inode (the same directory
+    /// entry reference) stay one file.
+    pub fn tree(&self) -> Result<crate::build::Node> {
+        let mut budget = MAX_TREE_NODES;
+        self.node_tree(self.inner.sup.root, "", 0, &mut budget)
+    }
+
+    fn node_tree(
+        &self,
+        at: u64,
+        name: &str,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Result<crate::build::Node> {
+        use crate::build::{Content, Data, Node, Special};
+        if depth > 256 {
+            return Err(invalid(at, "folder depth", u64::from(depth)));
+        }
+        // A folder that lists itself would otherwise be walked without end.
+        *budget = budget
+            .checked_sub(1)
+            .ok_or_else(|| invalid(at, "entries in the image", u64::from(MAX_TREE_NODES)))?;
+        let (i, m) = self.inner.inode_at(at)?;
+        let mut id = Some(at);
+        let content = match i.kind {
+            Kind::Dir => {
+                id = None;
+                let mut kids = Vec::new();
+                let mut walk = self.inner.walk(&i)?;
+                while let Some(f) = self.inner.next(&mut walk)? {
+                    kids.push(self.node_tree(f.node, &f.name, depth.saturating_add(1), budget)?);
+                }
+                Content::Dir(kids)
+            }
+            Kind::File => Content::File(Data::Raw(Arc::new(RawFile {
+                file: self.file_of(at, &i, m)?,
+            }))),
+            Kind::Link => Content::Link(String::from_utf8_lossy(&i.target).into_owned()),
+            Kind::Block => Content::Special(Special::Block(i.rdev)),
+            Kind::Char => Content::Special(Special::Char(i.rdev)),
+            Kind::Fifo => Content::Special(Special::Fifo),
+            Kind::Socket => Content::Special(Special::Socket),
+        };
+        let mut xattrs = Vec::new();
+        for (attr, _, _) in self.inner.attributes(&i, None, 0)? {
+            let value = self
+                .inner
+                .attributes(
+                    &i,
+                    Some(&attr),
+                    usize::try_from(MAX_XATTRS).unwrap_or(usize::MAX),
+                )?
+                .into_iter()
+                .find_map(|(_, _, v)| v)
+                .unwrap_or_default();
+            xattrs.push((attr, value));
+        }
+        Ok(Node {
+            name: name.into(),
+            mode: i.mode & 0o7777,
+            uid: self.inner.id(i.uid)?,
+            gid: self.inner.id(i.gid)?,
+            mtime: i.mtime,
+            xattrs,
+            id,
+            content,
+        })
+    }
+}
+
 fn node_kind(k: Kind) -> NodeKind {
     match k {
         Kind::Dir => NodeKind::Directory,
@@ -783,6 +928,57 @@ fn type_bits(k: Kind) -> u16 {
         Kind::Char => 0o020_000,
         Kind::Fifo => 0o010_000,
         Kind::Socket => 0o140_000,
+    }
+}
+
+impl Squashfs {
+    /// The blocks of a file whose inode is `i`, found at the cursor `m` left by `inode_at`.
+    fn file_of(&self, node_at: u64, i: &Inode, mut m: Meta) -> Result<SqFile> {
+        let n = usize::try_from(i.blocks).unwrap_or(0);
+        let raw = m.read(n.saturating_mul(4))?;
+        let mut r = Rd::new(&raw, node_at);
+        let mut sizes = Vec::with_capacity(n);
+        let mut offs = Vec::with_capacity(n.saturating_add(1));
+        let mut at = i.start;
+        if n > 0 && at < SUPER_LEN {
+            return Err(invalid(node_at, "file data start", at));
+        }
+        offs.push(at);
+        for _ in 0..n {
+            let w = r.u32()?;
+            at = at.saturating_add(u64::from(w & !UNCOMPRESSED_BLOCK));
+            sizes.push(w);
+            offs.push(at);
+        }
+        if at > self.inner.limit {
+            return Err(out_of_range(
+                node_at,
+                "file data end",
+                at,
+                "image size",
+                self.inner.limit,
+            ));
+        }
+        let frag = (i.frag != NONE32).then_some((i.frag, i.frag_offset));
+        if let Some((fi, _)) = frag
+            && fi >= self.inner.sup.frag_count
+        {
+            return Err(out_of_range(
+                node_at,
+                "fragment index",
+                u64::from(fi),
+                "fragment count",
+                u64::from(self.inner.sup.frag_count),
+            ));
+        }
+        Ok(SqFile {
+            inner: Arc::clone(&self.inner),
+            size: i.size,
+            offs,
+            sizes,
+            frag,
+            cache: Mutex::new(None),
+        })
     }
 }
 
@@ -969,58 +1165,14 @@ impl FileSystem for Squashfs {
     }
 
     fn open(&self, node: NodeId, stream: Stream) -> Result<Arc<dyn BlockSource>> {
-        let (i, mut m) = self.inner.inode_at(node.0)?;
+        let (i, m) = self.inner.inode_at(node.0)?;
         if i.kind == Kind::Dir {
             return Err(Error::IsADirectory { node: node.0 });
         }
         if stream == Stream::Resource || i.kind != Kind::File {
             return Err(Error::NoSuchStream { node: node.0 });
         }
-        let n = usize::try_from(i.blocks).unwrap_or(0);
-        let raw = m.read(n.saturating_mul(4))?;
-        let mut r = Rd::new(&raw, node.0);
-        let mut sizes = Vec::with_capacity(n);
-        let mut offs = Vec::with_capacity(n.saturating_add(1));
-        let mut at = i.start;
-        if n > 0 && at < SUPER_LEN {
-            return Err(invalid(node.0, "file data start", at));
-        }
-        offs.push(at);
-        for _ in 0..n {
-            let w = r.u32()?;
-            at = at.saturating_add(u64::from(w & !UNCOMPRESSED_BLOCK));
-            sizes.push(w);
-            offs.push(at);
-        }
-        if at > self.inner.limit {
-            return Err(out_of_range(
-                node.0,
-                "file data end",
-                at,
-                "image size",
-                self.inner.limit,
-            ));
-        }
-        let frag = (i.frag != NONE32).then_some((i.frag, i.frag_offset));
-        if let Some((fi, _)) = frag
-            && fi >= self.inner.sup.frag_count
-        {
-            return Err(out_of_range(
-                node.0,
-                "fragment index",
-                u64::from(fi),
-                "fragment count",
-                u64::from(self.inner.sup.frag_count),
-            ));
-        }
-        Ok(Arc::new(SqFile {
-            inner: Arc::clone(&self.inner),
-            size: i.size,
-            offs,
-            sizes,
-            frag,
-            cache: Mutex::new(None),
-        }))
+        Ok(Arc::new(self.file_of(node.0, &i, m)?))
     }
 
     fn xattrs(&self, node: NodeId) -> Result<Vec<XattrInfo>> {

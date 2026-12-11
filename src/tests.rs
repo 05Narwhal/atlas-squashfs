@@ -318,3 +318,282 @@ fn b0_export_table_finds_inodes() {
     let plain = mount(image("noexports").unwrap()).unwrap();
     assert_eq!(plain.node_by_number(1).unwrap(), None);
 }
+
+mod encoded {
+    use super::*;
+    use crate::build::{Content, Data, Node, Options, Special, encode};
+    use crate::testkit::pattern;
+
+    fn sample() -> Node {
+        let mut big = Node::file("big.bin", 0o644, Data::Bytes(pattern(300_000).into()));
+        big.uid = 1000;
+        big.gid = 100;
+        big.mtime = 1_700_000_001;
+        big.xattrs = vec![
+            ("user.note".into(), b"hello".to_vec()),
+            ("security.cap".into(), vec![1, 2, 3]),
+        ];
+        // Blocks of zeros are left out, and the tail is a fragment.
+        let mut holey = vec![0u8; 3 * 65_536 + 123];
+        holey[70_000..70_010].copy_from_slice(b"0123456789");
+        let mut linked = Node::file("hard-a", 0o600, Data::Bytes(pattern(5000).into()));
+        linked.id = Some(7);
+        let mut linked2 = Node::file("hard-b", 0o600, Data::Bytes(pattern(5000).into()));
+        linked2.id = Some(7);
+        let mut dev = Node::dir("dev", 0o755, Vec::new());
+        dev.content = Content::Dir(vec![
+            Node {
+                content: Content::Special(Special::Char(0x0501)),
+                ..Node::file("console", 0o600, Data::Bytes(Vec::new().into()))
+            },
+            Node {
+                content: Content::Special(Special::Fifo),
+                ..Node::file("pipe", 0o600, Data::Bytes(Vec::new().into()))
+            },
+        ]);
+        let many: Vec<Node> = (0..700)
+            .map(|i| {
+                Node::file(
+                    &format!("file-with-a-long-name-{i:04}.txt"),
+                    0o644,
+                    Data::Bytes(format!("{i}").into_bytes().into()),
+                )
+            })
+            .collect();
+        Node::dir(
+            "",
+            0o755,
+            vec![
+                big,
+                Node::file("empty", 0o644, Data::Bytes(Vec::new().into())),
+                Node::file("holey", 0o644, Data::Bytes(holey.into())),
+                Node::file("small", 0o644, Data::Bytes(b"tiny".to_vec().into())),
+                Node::link("lnk", "big.bin"),
+                linked,
+                linked2,
+                dev,
+                Node::dir("many", 0o755, many),
+                Node::dir("nothing", 0o700, Vec::new()),
+            ],
+        )
+    }
+
+    fn manifest_of(bytes: Vec<u8>) -> (String, String) {
+        let fs = mount_mem(bytes);
+        let (mut out, mut xs) = (String::new(), String::new());
+        manifest(&fs, fs.root(), "", &mut out, &mut xs);
+        (out, xs)
+    }
+
+    fn rebuilt(fs: &Squashfs, options: &Options) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        encode(&fs.tree().unwrap(), options, &mut out).unwrap();
+        out.into_inner()
+    }
+
+    fn options_of(fs: &Squashfs) -> Options {
+        Options {
+            compressor: fs.compressor(),
+            block_size: fs.block_size(),
+            compressor_options: fs.compressor_options().to_vec(),
+            mod_time: fs.mod_time(),
+            fragments: !fs.flags().has(crate::Flags::NO_FRAGMENTS),
+            exportable: fs.flags().has(crate::Flags::EXPORTABLE),
+        }
+    }
+
+    #[test]
+    fn every_compressor_writes_what_the_reader_reads() {
+        for comp in [
+            Compressor::Gzip,
+            Compressor::Lzma,
+            Compressor::Lzo,
+            Compressor::Xz,
+            Compressor::Lz4,
+            Compressor::Zstd,
+        ] {
+            for (fragments, exportable) in [(true, true), (false, false)] {
+                let options = Options {
+                    compressor: comp,
+                    block_size: 65_536,
+                    fragments,
+                    exportable,
+                    mod_time: 1_700_000_000,
+                    ..Options::default()
+                };
+                let mut out = std::io::Cursor::new(Vec::new());
+                encode(&sample(), &options, &mut out).unwrap();
+                let bytes = out.into_inner();
+                assert_eq!(bytes.len() % 4096, 0);
+                let fs = mount_mem(bytes.clone());
+                assert_eq!(fs.compressor(), comp);
+                assert_eq!(fs.fragment_count() > 0, fragments, "{comp:?}");
+                let (m, x) = manifest_of(bytes);
+                assert!(m.contains("f /big.bin 644 300000"), "{comp:?}\n{m}");
+                assert!(m.contains("f /holey 644 196731"), "{comp:?}");
+                assert!(m.contains("l /lnk big.bin"), "{comp:?}");
+                assert_eq!(m.lines().filter(|l| l.contains("/many/")).count(), 700);
+                assert!(x.contains("x /big.bin user.note 5"), "{comp:?}");
+                assert!(x.contains("x /big.bin security.cap 3"), "{comp:?}");
+                // The file read back is the file written, through the tree again.
+                let fs = mount_mem(rebuilt(&mount_mem(encode_to_vec(&options)), &options));
+                let a = fs.lookup(fs.root(), "big.bin").unwrap().unwrap();
+                let src = fs.open(a, Stream::Data).unwrap();
+                let mut buf = vec![0u8; 300_000];
+                src.read_at(0, &mut buf).unwrap();
+                assert_eq!(buf, pattern(300_000), "{comp:?}");
+                // Hard links are one inode.
+                let h1 = fs.lookup(fs.root(), "hard-a").unwrap().unwrap();
+                let h2 = fs.lookup(fs.root(), "hard-b").unwrap().unwrap();
+                assert_eq!(h1, h2, "{comp:?}");
+                if exportable {
+                    let n = fs.number(h1).unwrap();
+                    assert_eq!(fs.node_by_number(n).unwrap(), Some(h1));
+                }
+            }
+        }
+    }
+
+    fn encode_to_vec(options: &Options) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        encode(&sample(), options, &mut out).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn a_rebuilt_tree_reads_the_same_and_copies_stored_blocks() {
+        for comp in [Compressor::Gzip, Compressor::Zstd, Compressor::Xz] {
+            let options = Options {
+                compressor: comp,
+                block_size: 65_536,
+                ..Options::default()
+            };
+            let first = encode_to_vec(&options);
+            let fs = mount_mem(first.clone());
+            let again = rebuilt(&fs, &options_of(&fs));
+            let (m1, x1) = manifest_of(again.clone());
+            let (m0, x0) = manifest_of(first.clone());
+            for (a, b) in m1.lines().zip(m0.lines()) {
+                assert_eq!(a, b, "{comp:?}");
+            }
+            assert_eq!(m1.lines().count(), m0.lines().count(), "{comp:?}");
+            assert_eq!(x1, x0, "{comp:?}");
+            // Same encoder, same blocks: the stored blocks are copied, so the image is the same size.
+            assert_eq!(again.len(), first.len(), "{comp:?}");
+            // Another block size recompresses.
+            let other = Options {
+                block_size: 131_072,
+                ..options_of(&fs)
+            };
+            assert_eq!(manifest_of(rebuilt(&fs, &other)), manifest_of(first));
+        }
+    }
+
+    #[test]
+    fn what_the_format_cannot_hold_is_refused() {
+        let mut out = std::io::Cursor::new(Vec::new());
+        let options = Options::default();
+        let mut long = sample();
+        if let Content::Dir(k) = &mut long.content {
+            k.push(Node::file(
+                &"n".repeat(257),
+                0o644,
+                Data::Bytes(Vec::new().into()),
+            ));
+        }
+        assert!(encode(&long, &options, &mut out).is_err());
+        let mut bad = sample();
+        if let Content::Dir(k) = &mut bad.content {
+            k.push(Node {
+                xattrs: vec![("system.posix_acl_access".into(), vec![1])],
+                ..Node::file("x", 0o644, Data::Bytes(Vec::new().into()))
+            });
+        }
+        assert!(encode(&bad, &options, &mut std::io::Cursor::new(Vec::new())).is_err());
+        let mut dup = sample();
+        if let Content::Dir(k) = &mut dup.content {
+            k.push(Node::file("lnk", 0o644, Data::Bytes(Vec::new().into())));
+        }
+        assert!(encode(&dup, &options, &mut std::io::Cursor::new(Vec::new())).is_err());
+        let small = Options {
+            block_size: 1000,
+            ..options
+        };
+        assert!(encode(&sample(), &small, &mut std::io::Cursor::new(Vec::new())).is_err());
+    }
+
+    /// Writes the encoder's own images (every compressor, with and without fragments) and our
+    /// manifest of each, for the outside checkers (`b5/squashfs-encoded-check.sh`).
+    #[test]
+    #[ignore = "writes images under the testing folder"]
+    fn write_images_for_the_outside_checkers() {
+        let dir = testing_dir().join("b5/out-sq");
+        std::fs::create_dir_all(&dir).unwrap();
+        for comp in [
+            Compressor::Gzip,
+            Compressor::Lzma,
+            Compressor::Lzo,
+            Compressor::Xz,
+            Compressor::Lz4,
+            Compressor::Zstd,
+        ] {
+            for (tag, fragments, exportable, bs) in
+                [("frag", true, true, 65_536), ("nofrag", false, false, 4096)]
+            {
+                let options = Options {
+                    compressor: comp,
+                    block_size: bs,
+                    fragments,
+                    exportable,
+                    mod_time: 1_700_000_000,
+                    ..Options::default()
+                };
+                let bytes = encode_to_vec(&options);
+                let name = format!("enc-{}-{tag}", comp.name());
+                std::fs::write(dir.join(format!("{name}.sqfs")), &bytes).unwrap();
+                let (m, x) = manifest_of(bytes);
+                std::fs::write(dir.join(format!("{name}.txt")), m).unwrap();
+                std::fs::write(dir.join(format!("{name}.x.txt")), x).unwrap();
+            }
+        }
+    }
+
+    /// Every B0 image rebuilt without a change reads as `unsquashfs` shows the original.
+    #[test]
+    #[ignore = "needs the B0 images and manifests; writes the rebuilt images under b5/rebuild-sq"]
+    fn b0_images_rebuild_unchanged() {
+        let dir = testing_dir().join("b5/rebuild-sq");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut n = 0;
+        for e in std::fs::read_dir(testing_dir().join("images/squashfs")).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().and_then(|x| x.to_str()) != Some("sqfs") {
+                continue;
+            }
+            let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            let fs = mount(Arc::new(FileSource::open(&path).unwrap())).unwrap();
+            let bytes = rebuilt(&fs, &options_of(&fs));
+            std::fs::write(dir.join(format!("{name}.sqfs")), &bytes).unwrap();
+            let (m, x) = manifest_of(bytes.clone());
+            let m0 =
+                std::fs::read_to_string(testing_dir().join(format!("b5/manifests/sq-{name}.txt")))
+                    .unwrap();
+            let x0 = std::fs::read_to_string(
+                testing_dir().join(format!("b5/manifests/sq-{name}.x.txt")),
+            )
+            .unwrap_or_default();
+            assert_eq!(m.trim_end(), m0.trim_end(), "{name}");
+            assert_eq!(x.trim_end(), x0.trim_end(), "{name}: attributes");
+            let orig = std::fs::metadata(&path).unwrap().len();
+            // Copied blocks keep the size; the fragment and table layout may differ by a page or two.
+            assert!(
+                bytes.len() as u64 <= orig + 8192,
+                "{name}: {} -> {}",
+                orig,
+                bytes.len()
+            );
+            n += 1;
+        }
+        assert!(n >= 18, "only {n} images");
+    }
+}
