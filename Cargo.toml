@@ -1,9 +1,9 @@
 [package]
 name = "atlas-squashfs"
-version = "26.1.0-a"
+version = "26.1.1-a"
 edition = "2024"
 rust-version = "1.88"
-license = "GPL-3.0-or-later"
+license = "MIT OR Apache-2.0"
 description = "Read SquashFS 4 images (gzip, lzma, lzo, xz, lz4, zstd; fragments, xattrs, export table) and rebuild one with changes."
 repository = "https://github.com/05Narwhal/atlas-squashfs"
 documentation = "https://disk-atlas.julianloy.com/docs"
@@ -17,7 +17,7 @@ authors = ["Julian A. Loy"]
 test-util = []
 
 [dependencies]
-atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core" }
 # gzip blocks (zlib streams); the same crate atlas-btrfs and atlas-cramfs read zlib with. MIT/Zlib/Apache-2.0.
 miniz_oxide = "0.8"
 # zstd blocks; the crate atlas-btrfs reads zstd with. MIT.
