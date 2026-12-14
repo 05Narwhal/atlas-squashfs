@@ -17,7 +17,7 @@ authors = ["Julian A. Loy"]
 test-util = []
 
 [dependencies]
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
 # gzip blocks (zlib streams); the same crate atlas-btrfs and atlas-cramfs read zlib with. MIT/Zlib/Apache-2.0.
 miniz_oxide = "0.8"
 # zstd blocks; the crate atlas-btrfs reads zstd with. MIT.
