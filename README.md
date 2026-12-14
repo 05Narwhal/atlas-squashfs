@@ -2,6 +2,8 @@
 
 Read SquashFS 4 images in pure Rust, with no driver, no mounting and no `unsafe`. Part of the [Disk Atlas](https://disk-atlas.julianloy.com/docs) family: the image opens as an `atlas-fs-core` `FileSystem`, so a file explorer can list and read it like any other volume.
 
+## Quick start
+
 ```rust,no_run
 use std::sync::Arc;
 use atlas_fs_core::fs::{FileSystem, Stream};
